@@ -1,0 +1,14 @@
+# Pinned for macOS (Apple Silicon / Intel) + Python 3.11–3.12
+# System deps first:  brew install cairo pkg-config
+mediapipe==0.10.31
+numpy==1.26.4
+opencv-python==4.10.0.84
+pycairo==1.27.0
+PyOpenGL==3.1.7
+Pillow==10.4.0
+# mediapipe transitive pins (resolved on macOS arm64)
+absl-py==2.5.1
+cffi==2.1.1
+flatbuffers==25.12.19
+pycparser==3.12
+sounddevice==0.5.6
