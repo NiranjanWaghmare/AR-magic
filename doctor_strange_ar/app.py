@@ -25,7 +25,6 @@ from doctor_strange_ar.rendering.face_light import (
 from doctor_strange_ar.rendering.gesture_guide import GestureGuidePanel
 from doctor_strange_ar.rendering.gl_overlay import status_line as gl_status
 from doctor_strange_ar.tracking import HandTracker, PropTracker
-from doctor_strange_ar.tracking.clap import ClapDetector
 from doctor_strange_ar.tracking.face import FaceTracker
 from doctor_strange_ar.tracking.gestures import Gesture, GestureController, PinchPlasmaState
 
@@ -44,7 +43,7 @@ MODE_LABELS = {
     EffectMode.TIME: "Time Gem / Rewind",
 }
 
-GESTURE_HINT = "clap→open palms=shield | pinch=plasma  (arc/time/portal off)"
+GESTURE_HINT = "fold 2s=charge → open palms=mandalas | pinch=plasma"
 
 
 def smoke_test(
@@ -144,17 +143,15 @@ class DoctorStrangeApp:
         self._last_rewind_gesture_at = 0.0
         self._key_hold_effect = False
         self._prev_gesture = Gesture.NONE
-        self.tracking_active = False  # clap starts; clap stops
-        self.clap = ClapDetector()
+        self.tracking_active = True  # always on — clap removed (interfered with fold shield)
         self._fps_ema: float = 30.0
         self._perf_log_t: float = 0.0
 
     def run(self) -> None:
         print(gl_status())
-        print("CLAP to start tracking — CLAP again to stop.")
+        print("Tracking ON — Space pauses/resumes. Fold hands to open/close shield.")
         print("Gestures:", GESTURE_HINT)
         print("0 clear | Q quit  (H=guide L=landmarks off by default)")
-        self.clap.start()
         try:
             with (
                 WebcamCapture(index=self.camera_index) as cam,
@@ -176,7 +173,7 @@ class DoctorStrangeApp:
                     if frame is None:
                         out = cam.placeholder_frame()
                         try:
-                            self._draw_clap_banner(out, active=self.tracking_active)
+                            self._draw_tracking_banner(out, active=self.tracking_active)
                             out = self.guide.draw(out, time.perf_counter() - t0)
                             cv2.imshow(config.WINDOW_NAME, out)
                             self._handle_key(cv2.waitKey(1) & 0xFF)
@@ -191,35 +188,14 @@ class DoctorStrangeApp:
                     t = now - t0
 
                     try:
-                        # Clap toggles the tracking session — but the same physical
-                        # clap that arms namaste shield must NOT kill tracking.
-                        clapped = self.clap.poll()
-                        if clapped:
-                            if not self.tracking_active:
-                                self._toggle_tracking()
-                            elif self.gestures.namaste_audio_suppress_active:
-                                print(
-                                    "[shield-dbg] audio clap swallowed (namaste shield)",
-                                    flush=True,
-                                )
-                            elif self.mode == EffectMode.SHIELD:
-                                # Holding shields: ignore mic clap; Space still stops
-                                print(
-                                    "[shield-dbg] audio clap swallowed (shield active)",
-                                    flush=True,
-                                )
-                            else:
-                                self._toggle_tracking()
-
                         if not self.tracking_active:
-                            # No MediaPipe / no FX — clean camera only
+                            # Paused (Space) — clean camera only
                             out = frame.copy()
-                            self._draw_clap_banner(out, active=False)
+                            self._draw_tracking_banner(out, active=False)
                             out = self.guide.draw(out, t)
                             self._hud(out, [], dt, face_ok=False)
                             cv2.imshow(config.WINDOW_NAME, out)
                             self._handle_key(cv2.waitKey(1) & 0xFF)
-                            # Pace idle loop toward TARGET_FPS
                             elapsed = time.perf_counter() - loop_t0
                             if elapsed < frame_budget:
                                 time.sleep(frame_budget - elapsed)
@@ -229,10 +205,6 @@ class DoctorStrangeApp:
                         if self.mode == EffectMode.TIME or self.time_gem.is_rewinding:
                             self.time_gem.push_frame(frame)
                         hands = tracker.process(frame)
-                        # Visual two-hand clap while tracking arms namaste shield in
-                        # gestures — do NOT treat it as a session stop. Audio clap /
-                        # Space still toggles tracking on/off.
-                        self.clap.update_visual(hands)
 
                         # Prop blob scan is unused while spell/time are gated — skip for FPS
                         gesture = self.gestures.update(hands, dt)
@@ -289,6 +261,18 @@ class DoctorStrangeApp:
                         else:
                             out = frame
 
+                        # Shield fold charge glow (like string pre-spawn) — before open
+                        if self.mode != EffectMode.SHIELD:
+                            ch = self.gestures.shield_fold_charge
+                            if ch > 0.05:
+                                out = self.shield.apply_charge(
+                                    out,
+                                    hands,
+                                    ch,
+                                    t,
+                                    armed=self.gestures.shield_fold_armed,
+                                )
+
                         # Eldritch pinch plasma overlays idle/spell — never steals shield/portal
                         if (
                             self.mode not in (EffectMode.SHIELD, EffectMode.PORTAL)
@@ -312,7 +296,7 @@ class DoctorStrangeApp:
                         if self._show_landmarks:
                             out = self._draw_landmarks(out, hands)
 
-                        self._draw_clap_banner(out, active=True)
+                        self._draw_tracking_banner(out, active=True)
                         self._hud(out, hands, dt, face_ok=face is not None)
                         cv2.imshow(config.WINDOW_NAME, out)
                         self._handle_key(cv2.waitKey(1) & 0xFF)
@@ -346,45 +330,34 @@ class DoctorStrangeApp:
                 except Exception:
                     pass
         finally:
-            self.clap.stop()
+            pass
 
     def _toggle_tracking(self) -> None:
         self.tracking_active = not self.tracking_active
         if self.tracking_active:
-            print("CLAP → tracking ON")
+            print("Space → tracking ON")
         else:
-            print("CLAP → tracking OFF")
+            print("Space → tracking OFF")
             self._clear_fx()
             self._key_hold_effect = False
 
-    def _draw_clap_banner(self, frame: np.ndarray, active: bool) -> None:
+    def _draw_tracking_banner(self, frame: np.ndarray, active: bool) -> None:
         h, w = frame.shape[:2]
         if active:
-            msg = "TRACKING ON — clap to stop"
+            msg = "TRACKING ON — Space to pause"
             color = (80, 255, 140)
         else:
-            msg = "CLAP TO START"
+            msg = "PAUSED — Space to resume"
             color = (40, 200, 255)
-            # Dim the feed slightly so the prompt reads clearly
             frame[:] = (frame.astype(np.float32) * 0.55).astype(np.uint8)
             cv2.putText(
                 frame,
                 msg,
-                (max(20, w // 2 - 180), h // 2),
+                (max(20, w // 2 - 220), h // 2),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                1.2,
+                1.1,
                 color,
                 3,
-                cv2.LINE_AA,
-            )
-            cv2.putText(
-                frame,
-                self.clap.status[:70],
-                (max(20, w // 2 - 200), h // 2 + 40),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (180, 180, 180),
-                1,
                 cv2.LINE_AA,
             )
             return
@@ -512,7 +485,7 @@ class DoctorStrangeApp:
             # Time gem / rewind temporarily disabled
             pass
         elif key == ord(" "):
-            # Space = manual clap toggle (for quiet rooms / no mic)
+            # Space = pause / resume tracking
             self._toggle_tracking()
 
     def _draw_landmarks(self, frame: np.ndarray, hands) -> np.ndarray:
@@ -577,7 +550,7 @@ class DoctorStrangeApp:
             + (" | G:on" if self._gesture_mode else " | G:off"),
             f"FPS {fps:4.1f} | hands {len(hands)} | face {'yes' if face_ok else 'no'} | buf {self.time_gem.buffer_len}f",
             GESTURE_HINT,
-            "CLAP start/stop  |  Space=clap  0 clear  Q quit",
+            "Space=pause  |  0 clear  Q quit",
         ]
         cv2.putText(
             frame,

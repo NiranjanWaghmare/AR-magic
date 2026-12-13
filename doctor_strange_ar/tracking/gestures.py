@@ -205,7 +205,7 @@ def shield_hold_ok(f: GestureFeatures) -> bool:
 
 
 def namaste_palm_ok(f: GestureFeatures) -> bool:
-    """One hand of the clap→open namaste: open palm facing camera, not pinching."""
+    """One hand of fold→open shield: open palm facing camera, not pinching."""
     if f.is_fist or not f.palm_facing_camera:
         return False
     if f.pinch_closed or f.tip_pinch_px < max(40.0, f.palm_span * 0.38):
@@ -412,19 +412,19 @@ class GestureController:
     _clock: float = field(default=0.0)
     _shield_latched: bool = False
     _shield_lost_s: float = 0.0
-    # Sustained prayer/fold (palm proximity) before shield close — avoids flicker miss
-    shield_fold_close_s: float = 0.25
-    shield_fold_close_px: float = 100.0
+    # Fold-hands charge = same cadence as plasma strings (2s hold)
+    shield_fold_charge_s: float = 2.0  # 1s silent + 1s glow → charged
+    shield_fold_close_s: float = 0.35  # quick fold to dismiss once open
+    shield_fold_close_px: float = 160.0
+    shield_fold_open_px: float = 180.0
+    fold_charged_hold_s: float = 4.0  # time to open palms after charged
     _shield_fold_s: float = 0.0
-    # Clap → namaste open window (shield engage only; not session toggle)
-    namaste_arm_window_s: float = 1.8
-    namaste_clap_close_px: float = 90.0
-    namaste_clap_open_px: float = 130.0
-    _namaste_armed_s: float = 0.0
-    _namaste_clap_close: bool = False
-    # Swallow audio session-toggle clap during namaste (same clap was killing tracking)
-    _namaste_audio_suppress_s: float = 0.0
-    namaste_audio_suppress_hold_s: float = 1.6
+    _fold_charged: bool = False  # 2s done — waiting for palms toward camera
+    _fold_charged_s: float = 0.0
+    # After spawn/close, ignore fold until palms separate
+    _fold_needs_release: bool = False
+    _fold_close_pending: bool = False
+    _fold_dbg_t: float = 0.0
     last_gesture: Gesture = Gesture.NONE
     last_features: list[GestureFeatures] = field(default_factory=list)
     status_text: str = "Show a gesture…"
@@ -465,24 +465,24 @@ class GestureController:
         if self.portal_cast.phase != PortalCastPhase.IDLE:
             self._reset_portal_cast("")
 
-        # Shield: clap (both hands) → open both palms to camera (namaste). Not raw open-palm.
-        namaste_fire = self._update_namaste_shield(feats, hand_by_label, dt)
-        raw = Gesture.OPEN_PALM if namaste_fire else self._classify(feats)
+        # Shield: fold-hands proximity only (no clap). Open = fold then palms out; close = fold.
+        fold_fire = self._update_fold_shield(feats, hand_by_label, dt)
+        raw = Gesture.OPEN_PALM if fold_fire else self._classify(feats)
         self._history.append(raw)
-        # Namaste sequence already validated — confirm immediately (no 5-frame debounce)
-        if namaste_fire or raw == Gesture.OPEN_PALM:
+        # Fold sequence already validated — confirm immediately (no 5-frame debounce)
+        if fold_fire or raw == Gesture.OPEN_PALM:
             confirmed = Gesture.OPEN_PALM
         else:
             confirmed = self._debounce(raw)
 
-        # Shield latch/holdover once namaste-triggered
-        if confirmed == Gesture.OPEN_PALM and (namaste_fire or self._shield_latched):
+        # Shield latch/holdover once fold-triggered
+        if confirmed == Gesture.OPEN_PALM and (fold_fire or self._shield_latched):
             self._shield_latched = True
             self._shield_lost_s = 0.0
-            self._shield_fold_s = 0.0
             confirmed = Gesture.OPEN_PALM
         elif self._shield_latched:
-            hard_off = any(f.is_fist for f in feats) or not feats
+            fist_off = any(f.is_fist for f in feats)
+            hands_gone = not feats
             by = {f.label: f for f in feats}
             left_f, right_f = by.get("Left"), by.get("Right")
             if left_f is not None and right_f is not None:
@@ -490,58 +490,57 @@ class GestureController:
             else:
                 soft_ok = any(shield_hold_ok(f) for f in feats)
 
-            # Fold-close: sustained palm proximity (prayer). Soft hold_ok flicker used
-            # to reset lost_s before 0.28s, so real folds often never registered.
-            folding = False
-            left_h, right_h = hand_by_label.get("Left"), hand_by_label.get("Right")
-            if left_h is not None and right_h is not None:
-                fold_d = math.hypot(
-                    left_h.palm_center[0] - right_h.palm_center[0],
-                    left_h.palm_center[1] - right_h.palm_center[1],
-                )
-                folding = fold_d < self.shield_fold_close_px
-            if folding:
-                self._shield_fold_s += dt
-            else:
-                self._shield_fold_s = 0.0
+            folding, _fold_d = self._fold_proximity(hand_by_label)
+            fold_close = getattr(self, "_fold_close_pending", False)
+            self._fold_close_pending = False
 
-            if hard_off or not soft_ok:
+            # Fist = intentional dismiss (short confirm). Don't soft-kill while folded.
+            if fist_off:
                 self._shield_lost_s += dt
-            elif not folding:
-                # Only clear soft-loss while palms are clearly apart — folding
-                # briefly looking soft_ok must not wipe the close progress.
+            elif hands_gone:
+                self._shield_lost_s += dt
+            elif folding:
+                self._shield_lost_s = 0.0
+            elif not soft_ok:
+                self._shield_lost_s += dt
+            else:
                 self._shield_lost_s = 0.0
 
-            fold_close = self._shield_fold_s >= self.shield_fold_close_s
-            soft_close = self._shield_lost_s >= 0.28 or (
-                hard_off and self._shield_lost_s >= 0.10
-            )
-            if fold_close or soft_close:
-                if fold_close:
-                    print(
-                        f"[shield-dbg] fold-close after {self._shield_fold_s:.2f}s",
-                        flush=True,
-                    )
+            fist_close = fist_off and self._shield_lost_s >= 0.12
+            soft_close = (not fist_off) and self._shield_lost_s >= 0.55
+            if fold_close or fist_close or soft_close:
+                if fist_close:
+                    reason = "fist-close"
+                elif fold_close:
+                    reason = "fold-close"
+                else:
+                    reason = "soft-close"
+                print(
+                    f"[shield-dbg] {reason} (lost={self._shield_lost_s:.2f}s)",
+                    flush=True,
+                )
                 self._shield_latched = False
                 self._shield_lost_s = 0.0
                 self._shield_fold_s = 0.0
-                self._namaste_armed_s = 0.0
+                self._fold_charged = False
+                self._fold_charged_s = 0.0
+                self._fold_needs_release = True
             else:
                 confirmed = Gesture.OPEN_PALM
         else:
-            self._shield_fold_s = 0.0
-            # Never promote raw OPEN_PALM without namaste path
-            if confirmed == Gesture.OPEN_PALM and not namaste_fire:
+            # Never promote raw OPEN_PALM without fold path
+            if confirmed == Gesture.OPEN_PALM and not fold_fire:
                 confirmed = Gesture.NONE
         if confirmed in (Gesture.DUAL_RINGS, Gesture.TIME_FIST, Gesture.REWIND_TWIST):
             self._shield_latched = False
             self._shield_lost_s = 0.0
             self._shield_fold_s = 0.0
-            self._namaste_armed_s = 0.0
+            self._fold_charged = False
+            self._fold_charged_s = 0.0
 
         self.last_gesture = confirmed
-        # Plasma overlays idle / spell. OPEN_PALM only comes from namaste (classify
-        # gated) — shield wins and always clears plasma, including latched arcs.
+        # Plasma overlays idle / spell. OPEN_PALM only from fold path (classify gated)
+        # — shield wins and always clears plasma, including latched arcs.
         if confirmed == Gesture.DUAL_RINGS:
             if self.plasma.any_active:
                 print(
@@ -556,7 +555,7 @@ class GestureController:
                 or any(self.plasma._arc_latched.values())
             ):
                 print(
-                    f"[plasma-dbg] END plasma reason=OPEN_PALM/namaste shield",
+                    f"[plasma-dbg] END plasma reason=OPEN_PALM/fold shield",
                     flush=True,
                 )
             self.plasma = PinchPlasmaState()
@@ -901,74 +900,130 @@ class GestureController:
             ps.right_mid = right_f.pinch_mid
 
     @property
-    def namaste_audio_suppress_active(self) -> bool:
-        """True while audio clap must not toggle the tracking session."""
-        return self._namaste_audio_suppress_s > 0.0 or self._namaste_clap_close
+    def shield_fold_charge(self) -> float:
+        """0→1 over 2s fold; stays 1.0 while charged waiting for palms."""
+        if self._shield_latched:
+            return 0.0
+        if self._fold_charged:
+            return 1.0
+        need = max(self.shield_fold_charge_s, 1e-3)
+        return float(max(0.0, min(1.0, self._shield_fold_s / need)))
 
-    def _update_namaste_shield(
+    @property
+    def shield_fold_armed(self) -> bool:
+        """True when 2s charge done — seam fully lit, waiting for open palms."""
+        return self._fold_charged and not self._shield_latched
+
+    def _fold_proximity(
+        self, hands: dict[str, TrackedHand]
+    ) -> tuple[bool, float]:
+        """Return (folding, palm_distance_px). Uses any two tracked hands."""
+        if len(hands) < 2:
+            return False, 1e9
+        vals = list(hands.values())
+        a, b = vals[0], vals[1]
+        d = math.hypot(
+            a.palm_center[0] - b.palm_center[0],
+            a.palm_center[1] - b.palm_center[1],
+        )
+        return d < self.shield_fold_close_px, d
+
+    @staticmethod
+    def _fold_open_palms_ok(feats: list[GestureFeatures]) -> bool:
+        """Both palms open-ish toward camera — required before mandalas."""
+        if len(feats) < 2:
+            return False
+        ok = 0
+        for f in feats:
+            if f.is_fist:
+                continue
+            if f.palm_facing_camera and f.open_count >= 3 and f.curl_score <= 0.55:
+                ok += 1
+            elif f.is_open_palm:
+                ok += 1
+        return ok >= 2
+
+    def _update_fold_shield(
         self,
         feats: list[GestureFeatures],
         hands: dict[str, TrackedHand],
         dt: float,
     ) -> bool:
         """
-        Clap (palms close→open) then both palms open toward camera within the arm window.
-        Returns True on the frame the namaste open completes (shield engage).
-        Open-palm alone never arms — classify is also gated off for OPEN_PALM.
+        String-like charge, then palms-out for mandalas:
+          0–1s fold — silent
+          1–2s fold — seam charge glow
+          2s      — CHARGED (seam bright) — mandalas NOT yet
+          open palms toward camera — mandalas appear
+        Fold again (~0.35s) after opening to dismiss.
         """
-        if self._namaste_armed_s > 0.0:
-            self._namaste_armed_s = max(0.0, self._namaste_armed_s - dt)
-        if self._namaste_audio_suppress_s > 0.0:
-            self._namaste_audio_suppress_s = max(0.0, self._namaste_audio_suppress_s - dt)
+        self._fold_close_pending = False
+        if self._fold_charged and not self._shield_latched:
+            self._fold_charged_s = max(0.0, self._fold_charged_s - dt)
+            if self._fold_charged_s <= 0.0:
+                self._fold_charged = False
+                print("[shield-dbg] charged expired — fold again", flush=True)
+
         if len(hands) < 2:
-            self._namaste_clap_close = False
-            return False
-        # Two-hand tip-pinch (string path): palm centers are close — do not treat
-        # that proximity as a namaste clap (would arm/wipe plasma on stretch).
-        by_f = {f.label: f for f in feats}
-        lf, rf = by_f.get("Left"), by_f.get("Right")
-        if (
-            lf is not None
-            and rf is not None
-            and (lf.pinch_closed or lf.tip_pinch_px < max(42.0, lf.palm_span * 0.42))
-            and (rf.pinch_closed or rf.tip_pinch_px < max(42.0, rf.palm_span * 0.42))
-        ):
-            return False
-        # Visual clap arm (does not toggle session)
-        labels = list(hands.keys())
-        a, b = hands[labels[0]], hands[labels[1]]
-        d = math.hypot(
-            a.palm_center[0] - b.palm_center[0],
-            a.palm_center[1] - b.palm_center[1],
-        )
-        # Do NOT block namaste on plasma — a latched arc was preventing shield
-        # entirely; shield engage clears plasma in update() instead.
-        if d < self.namaste_clap_close_px:
-            self._namaste_clap_close = True
-            # Palms closing for shield clap — suppress mic toggle for this gesture
-            self._namaste_audio_suppress_s = max(
-                self._namaste_audio_suppress_s, self.namaste_audio_suppress_hold_s
-            )
-        elif d > self.namaste_clap_open_px:
-            # Fold-close sets clap_close while shield is still latched. If we clear
-            # clap_close here without arming, the re-open token is consumed and the
-            # shield never re-arms after unlatch. Keep clap_close until idle, then arm.
-            if self._namaste_clap_close and not self._shield_latched:
-                self._namaste_armed_s = self.namaste_arm_window_s
-                self._namaste_audio_suppress_s = max(
-                    self._namaste_audio_suppress_s, self.namaste_audio_suppress_hold_s
+            if self._clock - self._fold_dbg_t >= 1.0:
+                self._fold_dbg_t = self._clock
+                print(
+                    f"[shield-dbg] waiting: need 2 hands (have {len(hands)}) "
+                    f"charge={self.shield_fold_charge:.2f} charged={self._fold_charged}",
+                    flush=True,
                 )
-                print("[shield-dbg] namaste armed after clap — open both palms", flush=True)
-                self._namaste_clap_close = False
-            elif not self._shield_latched:
-                self._namaste_clap_close = False
-            # else: still latched — preserve clap_close for re-arm after fold-close
-        if self._namaste_armed_s > 0.0 and both_namaste_palms(feats):
-            self._namaste_armed_s = 0.0
-            self._namaste_audio_suppress_s = max(
-                self._namaste_audio_suppress_s, self.namaste_audio_suppress_hold_s
+            return False
+
+        folding, d = self._fold_proximity(hands)
+        if not folding and d > self.shield_fold_open_px:
+            self._fold_needs_release = False
+
+        if folding:
+            if self._fold_needs_release:
+                self._shield_fold_s = 0.0
+            else:
+                self._shield_fold_s += dt
+                if self._shield_latched:
+                    if self._shield_fold_s >= self.shield_fold_close_s:
+                        self._fold_close_pending = True
+                elif (
+                    not self._fold_charged
+                    and self._shield_fold_s >= self.shield_fold_charge_s
+                ):
+                    # Charged only — wait for palms toward camera for mandalas
+                    self._fold_charged = True
+                    self._fold_charged_s = self.fold_charged_hold_s
+                    self._shield_fold_s = self.shield_fold_charge_s
+                    print(
+                        "[shield-dbg] CHARGED — open both palms toward camera",
+                        flush=True,
+                    )
+        else:
+            if not self._fold_charged:
+                self._shield_fold_s = 0.0
+
+        if self._clock - self._fold_dbg_t >= 0.75:
+            self._fold_dbg_t = self._clock
+            print(
+                f"[shield-dbg] d={d:.0f} fold={folding} "
+                f"charge={self.shield_fold_charge:.2f} charged={self._fold_charged} "
+                f"palms={self._fold_open_palms_ok(feats)} "
+                f"latched={self._shield_latched} release={self._fold_needs_release}",
+                flush=True,
             )
-            print("[shield-dbg] namaste open → shield", flush=True)
+
+        # Mandalas only after charge AND palms open toward camera (not while folded)
+        if (
+            self._fold_charged
+            and not self._shield_latched
+            and not folding
+            and self._fold_open_palms_ok(feats)
+        ):
+            self._fold_charged = False
+            self._fold_charged_s = 0.0
+            self._shield_fold_s = 0.0
+            self._fold_needs_release = True
+            print(f"[shield-dbg] palms open → mandalas (d={d:.0f})", flush=True)
             return True
         return False
 
@@ -1127,7 +1182,7 @@ class GestureController:
             return Gesture.TIME_FIST
         if rings and len(rings) == 1:
             return Gesture.SPELL_RING
-        # Open-palm alone does NOT raise shield — namaste clap→open path only
+        # Open-palm alone does NOT raise shield — fold-hands path only
         _ = palms  # kept for diagnostics / future dual-palm cues
         return Gesture.NONE
 

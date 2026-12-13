@@ -25,6 +25,83 @@ from doctor_strange_ar.tracking.gestures import (
 from doctor_strange_ar.tracking.hands import TrackedHand
 
 
+def _charge_seam_line(
+    frame: np.ndarray,
+    pts: list[tuple[int, int]],
+    intensity: float,
+    *,
+    ready: bool = False,
+) -> np.ndarray:
+    """Straight gold light along the palm joining plane."""
+    if len(pts) < 2:
+        return frame
+    out = frame.copy()
+    # Outer halo → amber → white-gold core (reads as a seam, not blobs)
+    if ready:
+        layers = (
+            (9, (18, 110, 240), 0.28 * intensity),
+            (5, (30, 170, 255), 0.45 * intensity),
+            (3, (170, 235, 255), 0.75 * intensity),
+            (1, (235, 250, 255), 0.98 * intensity),
+        )
+    else:
+        layers = (
+            (7, (12, 90, 220), 0.22 * intensity),
+            (4, (20, 145, 255), 0.40 * intensity),
+            (2, (150, 220, 255), 0.65 * intensity),
+            (1, (220, 245, 255), 0.90 * intensity),
+        )
+    for thick, bgr, alpha in layers:
+        overlay = out.copy()
+        for i in range(len(pts) - 1):
+            cv2.line(overlay, pts[i], pts[i + 1], bgr, thick, cv2.LINE_AA)
+        out = cv2.addWeighted(overlay, alpha, out, 1.0 - alpha, 0)
+    return out
+
+
+def _charge_point_glow(
+    frame: np.ndarray,
+    center: tuple[float, float],
+    radius: float,
+    intensity: float,
+    pulse: float,
+    *,
+    ready: bool = False,
+) -> np.ndarray:
+    """Gold charge orb on palm / between hands — brighter pulse when armed/ready."""
+    h, w = frame.shape[:2]
+    cx, cy = int(center[0]), int(center[1])
+    r = max(8, int(radius))
+    y0, x0 = max(0, cy - r), max(0, cx - r)
+    y1, x1 = min(h, cy + r), min(w, cx + r)
+    if y1 <= y0 or x1 <= x0:
+        return frame
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2).astype(np.float32)
+    fall = np.clip(1.0 - dist / float(r), 0, 1) ** 1.8
+    core = np.exp(-(dist ** 2) / (2.0 * (r * 0.28) ** 2))
+    boost = 1.25 if ready else 1.0
+    strength = (
+        float(intensity)
+        * boost
+        * (0.5 + 0.35 * pulse)
+        * (fall * 0.5 + core * 0.95)
+    )
+    # Ready = hotter white-gold; charging = deeper orange-gold
+    if ready:
+        plate = np.stack(
+            [strength * 50.0, strength * 210.0, strength * 255.0], axis=-1
+        )
+    else:
+        plate = np.stack(
+            [strength * 20.0, strength * 140.0, strength * 255.0], axis=-1
+        )
+    out = frame.copy()
+    roi = out[y0:y1, x0:x1].astype(np.float32)
+    out[y0:y1, x0:x1] = np.clip(roi + plate, 0, 255).astype(np.uint8)
+    return out
+
+
 def _boost_overlay_strokes(overlay_bgra: np.ndarray) -> np.ndarray:
     """Brighten mandala stroke pixels toward white-yellow without widening bloom."""
     out = overlay_bgra.astype(np.float32)
@@ -198,6 +275,94 @@ class PalmShieldEffect:
             print(f"[palm_shield] apply failed (skipping frame FX): {type(exc).__name__}: {exc}")
             return frame_bgr
 
+    def apply_charge(
+        self,
+        frame_bgr: np.ndarray,
+        hands: list[TrackedHand],
+        charge_01: float,
+        t: float,
+        *,
+        armed: bool = False,
+    ) -> np.ndarray:
+        """
+        Charge light along the joining plane of the two palms — a straight
+        gold line in the seam. When you open, circular mandalas take over.
+        """
+        c = float(max(0.0, min(1.0, charge_01)))
+        if c < 0.02 or len(hands) < 2:
+            return frame_bgr
+        # Same as strings: silent 0–1s (charge < 0.5), ramp 1–2s, full at spawn
+        if armed:
+            ramp = 1.0
+        elif c < 0.5:
+            return frame_bgr
+        else:
+            u = (c - 0.5) / 0.5
+            ramp = u * u * (3.0 - 2.0 * u)  # smoothstep
+        pulse = 0.5 + 0.5 * math.sin(t * (11.0 if armed else 7.0))
+        a, b = hands[0], hands[1]
+        p0 = a.palm_center
+        p1 = b.palm_center
+        mx = 0.5 * (p0[0] + p1[0])
+        my = 0.5 * (p0[1] + p1[1])
+
+        # Seam direction: along the fingers (wrist → middle tip), averaged.
+        # Fallback: perpendicular to palm-to-palm so the join reads as a line.
+        ux, uy = 0.0, -1.0
+        try:
+            def _up(h: TrackedHand) -> tuple[float, float]:
+                w = h.landmarks[config.WRIST]
+                m = h.landmarks[config.MIDDLE_TIP]
+                dx, dy = m.x - w.x, m.y - w.y
+                n = math.hypot(dx, dy) + 1e-6
+                return dx / n, dy / n
+
+            u0 = _up(a)
+            u1 = _up(b)
+            ux, uy = u0[0] + u1[0], u0[1] + u1[1]
+            n = math.hypot(ux, uy)
+            if n < 1e-3:
+                dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                ux, uy = -dy, dx
+                n = math.hypot(ux, uy) + 1e-6
+            ux, uy = ux / n, uy / n
+        except Exception:
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            ux, uy = -dy, dx
+            n = math.hypot(ux, uy) + 1e-6
+            ux, uy = ux / n, uy / n
+
+        # Line length from hand size — grows with charge
+        span = 0.5 * (
+            math.hypot(
+                a.landmarks[config.INDEX_MCP].x - a.landmarks[config.PINKY_MCP].x,
+                a.landmarks[config.INDEX_MCP].y - a.landmarks[config.PINKY_MCP].y,
+            )
+            + math.hypot(
+                b.landmarks[config.INDEX_MCP].x - b.landmarks[config.PINKY_MCP].x,
+                b.landmarks[config.INDEX_MCP].y - b.landmarks[config.PINKY_MCP].y,
+            )
+        )
+        half = max(55.0, span * 1.35) * (0.55 + 0.45 * ramp)
+        x0, y0 = mx - ux * half, my - uy * half
+        x1, y1 = mx + ux * half, my + uy * half
+        pts = [
+            (int(x0 + (x1 - x0) * i / 24), int(y0 + (y1 - y0) * i / 24))
+            for i in range(25)
+        ]
+        inten = (0.75 + 0.45 * ramp) * (1.2 if armed else 0.9) * (0.75 + 0.35 * pulse)
+        out = _charge_seam_line(frame_bgr, pts, inten, ready=armed)
+        # Soft hot core at the join mid (plane center)
+        out = _charge_point_glow(
+            out,
+            (mx, my),
+            18.0 + 14.0 * ramp,
+            (0.9 if armed else 0.55) * ramp,
+            pulse,
+            ready=armed,
+        )
+        return out
+
     def _smooth_pose(
         self, key: str, cx: float, cy: float, radius: float, spin: float, dt: float
     ) -> tuple[float, float, float, float]:
@@ -229,7 +394,7 @@ class PalmShieldEffect:
         pulse = 0.5 + 0.5 * math.sin(t * 2.4)
         seen: set[str] = set()
 
-        # Namaste path: fresh engage when BOTH palms open, OR app already latched
+        # Fold path: fresh engage when BOTH palms open, OR app already latched
         # SHIELD mode (engaged) so brief classify flicker doesn't blank the draw.
         feats = [analyze_hand(h) for h in hands]
         feat_by = {f.label: f for f in feats}
@@ -238,19 +403,13 @@ class PalmShieldEffect:
         for hand in hands:
             key = hand.handedness
             feat = feat_by.get(key) or analyze_hand(hand)
-            # Never single open-palm alone — need dual namaste OR gesture-latched mode
-            engage = (namaste_ready and namaste_palm_ok(feat)) or (
-                engaged and shield_hold_ok(feat)
-            )
+            # SHIELD mode (engaged) always draws — gesture fold path owns arm/disarm.
+            # Dual open palms can also engage before mode latches.
+            engage = bool(engaged) or (namaste_ready and namaste_palm_ok(feat))
             if engage:
                 self._latched[key] = 0.0
             elif key in self._latched:
-                # While SHIELD mode is still engaged, keep drawing through soft
-                # hold flicker — fold-close is confirmed in gestures (~0.25s),
-                # then mode drops and engaged goes False.
-                if engaged and not feat.is_fist:
-                    self._latched[key] = 0.0
-                elif feat.is_fist or not shield_hold_ok(feat):
+                if feat.is_fist or not shield_hold_ok(feat):
                     self._latched[key] = self._latched.get(key, 0.0) + dt
                 else:
                     self._latched[key] = 0.0
